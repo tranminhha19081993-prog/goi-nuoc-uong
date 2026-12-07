@@ -158,6 +158,21 @@ div[data-testid="stMetric"] { background:#fff; border:1px solid #e8e1d9; border-
   div[data-testid="stHorizontalBlock"]:has(.cart-row-mark):not(:has(.side-mark)) > div[data-testid="column"] { min-width:0 !important; }
   .stButton > button { padding-left:.4rem; padding-right:.4rem; }
 }
+
+/* ===== GIAO DIỆN V3 ===== */
+header[data-testid="stHeader"] { background:transparent; }
+.sec-title { font-size:1.08rem; font-weight:700; color:#2c1810; margin:2px 0 8px; }
+.brand-banner h1 a, .sec-title a { display:none; }
+.cart-bar { display:none; }
+.prod-wrap { position:relative; }
+.prod-img, .prod-ph { height:auto !important; aspect-ratio:4/3; }
+.qty-badge { position:absolute; top:8px; right:8px; background:#b91c1c; color:#fff; font-weight:700;
+  font-size:.8rem; min-width:26px; text-align:center; padding:2px 8px; border-radius:999px; box-shadow:0 2px 6px rgba(0,0,0,.25); }
+.item-name { min-height:2.5em; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+.stTabs [data-baseweb="tab-list"] { gap:4px; }
+.stTabs [data-baseweb="tab"] { font-weight:600; padding:8px 14px; }
+div[data-testid="stExpander"] { border-radius:12px; background:#fff; border:1px solid #e8e1d9; }
+@media (max-width: 640px) { .cart-bar { display:flex; } .qty-badge { top:6px; right:6px; } }
 </style>
 """, unsafe_allow_html=True)
 
@@ -274,13 +289,14 @@ def legacy_file_to_uri(path):
         return ""
 
 
-def img_tag(src):
+def img_tag(src, qty=0):
     src = str(src or "").strip()
     if src and not src.startswith(("http", "data:")) and os.path.exists(src):
         src = legacy_file_to_uri(src)
+    badge = f'<span class="qty-badge">×{qty}</span>' if qty else ""
     if src:
-        return f'<img class="prod-img" loading="lazy" src="{esc(src)}" alt="">'
-    return '<div class="prod-ph">☕</div>'
+        return f'<div class="prod-wrap"><img class="prod-img" loading="lazy" src="{esc(src)}" alt="">{badge}</div>'
+    return f'<div class="prod-wrap"><div class="prod-ph">☕</div>{badge}</div>'
 
 
 # ================= VIETQR / THANH TOÁN =================
@@ -518,7 +534,6 @@ def customer_view():
     st.markdown(f"""<div class="brand-banner"><div><h1>☕ {esc(SET['shop_name'])}</h1>
         <p>Chọn đồ uống & gửi đơn trực tiếp tới quầy</p></div>
         <div class="table-badge">📍 {esc(st.session_state.table_sel)}</div></div>""", unsafe_allow_html=True)
-    st.selectbox("📍 Số bàn của bạn", tables, key="table_sel")
     table = st.session_state.table_sel
 
     cart = st.session_state.cart
@@ -530,13 +545,16 @@ def customer_view():
 
     col_menu, col_side = st.columns([2.4, 1], gap="large")
     with col_side:
-        st.markdown("<span class='side-mark'></span>", unsafe_allow_html=True)
-        st.subheader("🛒 Đơn của bạn", anchor="gio-hang")
-        tab_cart, tab_my = st.tabs(["Giỏ hàng", "Đơn của tôi"])
+        with st.container(border=True):
+            st.markdown("<span class='side-mark'></span>", unsafe_allow_html=True)
+            st.subheader("🛒 Đơn của bạn", anchor="gio-hang")
+            tab_cart, tab_my = st.tabs(["Giỏ hàng", "Đơn của tôi"])
 
     # ---------- THỰC ĐƠN ----------
     with col_menu:
-        st.subheader("📋 Thực đơn")
+        st.markdown("<div class='sec-title'>📋 Thực đơn</div>", unsafe_allow_html=True)
+        tb1, tb2 = st.columns([1, 1.5])
+        tb1.selectbox("📍 Số bàn", tables, key="table_sel")
         menu_df = read_df("SELECT * FROM menu WHERE is_available = 1 ORDER BY category, name")
         cats = ["Tất cả"] + [c for c in menu_df["category"].dropna().unique()]
         if hasattr(st, "pills"):
@@ -544,7 +562,7 @@ def customer_view():
             selected_cat = sel or "Tất cả"
         else:
             selected_cat = st.selectbox("Danh mục", cats, label_visibility="collapsed")
-        q = st.text_input("🔍 Tìm món", placeholder="Ví dụ: cà phê, trà đào...", label_visibility="collapsed")
+        q = tb2.text_input("🔍 Tìm món", placeholder="Ví dụ: cà phê, trà đào...")
         fdf = menu_df if selected_cat == "Tất cả" else menu_df[menu_df["category"] == selected_cat]
         if q.strip():
             fdf = fdf[fdf["name"].str.contains(q.strip(), case=False, na=False, regex=False)]
@@ -560,7 +578,7 @@ def customer_view():
                         iid = str(row["id"])
                         qty = cart.get(iid, {}).get("qty", 0)
                         st.markdown(
-                            f"<span class='prod-grid-mark'></span>{img_tag(row['image_path'])}"
+                            f"<span class='prod-grid-mark'></span>{img_tag(row['image_path'], qty)}"
                             f"<div class='item-cat'>{esc(row['category'] or 'Đồ uống')}</div>"
                             f"<div class='item-name'>{esc(row['name'])}</div>"
                             f"<div class='item-price'>{vnd(row['price'])}</div>", unsafe_allow_html=True)
@@ -676,17 +694,19 @@ def set_paid(oid, key):
 
 
 def admin_login():
-    st.markdown("""<div class="brand-banner"><div><h1>🔐 ĐĂNG NHẬP QUẢN LÝ</h1>
-        <p>Đơn hàng, thực đơn, doanh thu & cài đặt</p></div></div>""", unsafe_allow_html=True)
-    with st.container(border=True):
-        pwd = st.text_input("Mật khẩu quản trị", type="password", placeholder="Nhập mật khẩu...")
-        if W(st.button, "Đăng nhập", type="primary", key="btn_login"):
-            if pwd == get_admin_pass():
-                st.session_state.is_admin = True
-                st.rerun()
-            else:
-                st.error("Mật khẩu không đúng.")
-    st.button("← Về trang gọi món", key="back_cust1", on_click=goto, args=("customer",))
+    _, mid, _ = st.columns([1, 1.6, 1])
+    with mid:
+        st.markdown("""<div class="brand-banner"><div><h1>🔐 Đăng nhập quản lý</h1>
+            <p>Đơn hàng, thực đơn, doanh thu & cài đặt</p></div></div>""", unsafe_allow_html=True)
+        with st.container(border=True):
+            pwd = st.text_input("Mật khẩu quản trị", type="password", placeholder="Nhập mật khẩu...")
+            if W(st.button, "Đăng nhập", type="primary", key="btn_login"):
+                if pwd == get_admin_pass():
+                    st.session_state.is_admin = True
+                    st.rerun()
+                else:
+                    st.error("Mật khẩu không đúng.")
+        st.button("← Về trang gọi món", key="back_cust1", on_click=goto, args=("customer",))
 
 
 def tab_dashboard():
@@ -986,9 +1006,9 @@ def admin_view():
     if not st.session_state.is_admin:
         admin_login()
         return
-    h1, h2, h3 = st.columns([4, 1.2, 1.2])
-    h1.markdown("""<div class="brand-banner" style="margin-bottom:0"><div><h1>🛎️ QUẢN LÝ QUÁN</h1>
-        <p>Theo dõi real-time & vận hành</p></div></div>""", unsafe_allow_html=True)
+    st.markdown(f"""<div class="brand-banner"><div><h1>🛎️ {esc(SET['shop_name'])} · Quản lý</h1>
+        <p>Theo dõi đơn real-time & vận hành · {now_vn().strftime('%d/%m/%Y')}</p></div></div>""", unsafe_allow_html=True)
+    _sp, h2, h3 = st.columns([5, 1.4, 1.2])
     h2.button("← Trang khách", key="back_cust2", on_click=goto, args=("customer",))
     if h3.button("Đăng xuất", key="logout"):
         st.session_state.is_admin = False
