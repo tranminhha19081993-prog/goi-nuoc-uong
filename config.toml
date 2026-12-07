@@ -1,0 +1,15 @@
+[server]
+enableWebsocketCompression = false
+runOnSave = false
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"
+
+[theme]
+primaryColor = "#5c3317"
+backgroundColor = "#f7f5f2"
+secondaryBackgroundColor = "#f3ece4"
+textColor = "#1f2937"
