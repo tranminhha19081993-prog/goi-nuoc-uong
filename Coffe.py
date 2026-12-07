@@ -137,20 +137,25 @@ div[data-testid="stVerticalBlockBorderWrapper"] { border-radius:14px !important;
 .pay-info { font-size:.92rem; line-height:1.55; margin-top:6px; }
 .status-pill { display:inline-block; padding:3px 10px; border-radius:999px; font-weight:600; font-size:.82rem; background:#f3ece4; }
 
+div[data-testid="stMetric"] { background:#fff; border:1px solid #e8e1d9; border-radius:12px; padding:10px 14px; }
+@media (min-width: 769px) {
+  div[data-testid="stColumn"]:has(.side-mark), div[data-testid="column"]:has(.side-mark) {
+      position:sticky; top:3.5rem; align-self:flex-start; max-height:calc(100vh - 4.5rem); overflow-y:auto; }
+}
 /* ===== MOBILE ===== */
 @media (max-width: 640px) {
   .block-container { padding-left:.7rem; padding-right:.7rem; }
   .brand-banner h1 { font-size:1.12rem; }
   .prod-img, .prod-ph { height:105px; }
   /* Lưới sản phẩm: 2 cột trên điện thoại */
-  div[data-testid="stHorizontalBlock"]:has(.prod-grid-mark) { flex-wrap:wrap !important; gap:.5rem !important; }
-  div[data-testid="stHorizontalBlock"]:has(.prod-grid-mark) > div[data-testid="stColumn"],
-  div[data-testid="stHorizontalBlock"]:has(.prod-grid-mark) > div[data-testid="column"] {
+  div[data-testid="stHorizontalBlock"]:has(.prod-grid-mark):not(:has(.side-mark)) { flex-wrap:wrap !important; gap:.5rem !important; }
+  div[data-testid="stHorizontalBlock"]:has(.prod-grid-mark):not(:has(.side-mark)) > div[data-testid="stColumn"],
+  div[data-testid="stHorizontalBlock"]:has(.prod-grid-mark):not(:has(.side-mark)) > div[data-testid="column"] {
       flex:1 1 calc(50% - .5rem) !important; min-width:calc(50% - .5rem) !important; width:calc(50% - .5rem) !important; }
   /* Dòng giỏ hàng: giữ trên 1 hàng */
-  div[data-testid="stHorizontalBlock"]:has(.cart-row-mark) { flex-wrap:nowrap !important; gap:.3rem !important; align-items:center; }
-  div[data-testid="stHorizontalBlock"]:has(.cart-row-mark) > div[data-testid="stColumn"],
-  div[data-testid="stHorizontalBlock"]:has(.cart-row-mark) > div[data-testid="column"] { min-width:0 !important; }
+  div[data-testid="stHorizontalBlock"]:has(.cart-row-mark):not(:has(.side-mark)) { flex-wrap:nowrap !important; gap:.3rem !important; align-items:center; }
+  div[data-testid="stHorizontalBlock"]:has(.cart-row-mark):not(:has(.side-mark)) > div[data-testid="stColumn"],
+  div[data-testid="stHorizontalBlock"]:has(.cart-row-mark):not(:has(.side-mark)) > div[data-testid="column"] { min-width:0 !important; }
   .stButton > button { padding-left:.4rem; padding-right:.4rem; }
 }
 </style>
@@ -520,13 +525,18 @@ def customer_view():
     n_items = sum(i["qty"] for i in cart.values())
     sub_all = sum(i["qty"] * i["price"] for i in cart.values())
     if n_items:
-        st.markdown(f"<div class='cart-bar'><span>🛒 <b>{n_items}</b> món</span><span>Tạm tính <b>{vnd(sub_all)}</b> · mở tab <b>Giỏ hàng</b></span></div>",
+        st.markdown(f"<div class='cart-bar'><span>🛒 <b>{n_items}</b> món</span><span><a href='#gio-hang' style='color:#ffd9a8;text-decoration:none'>Tạm tính <b>{vnd(sub_all)}</b> · Xem giỏ ›</a></span></div>",
                     unsafe_allow_html=True)
 
-    tab_menu, tab_cart, tab_my = st.tabs(["📋 Thực đơn", "🛒 Giỏ hàng", "📦 Đơn của tôi"])
+    col_menu, col_side = st.columns([2.4, 1], gap="large")
+    with col_side:
+        st.markdown("<span class='side-mark'></span>", unsafe_allow_html=True)
+        st.subheader("🛒 Đơn của bạn", anchor="gio-hang")
+        tab_cart, tab_my = st.tabs(["Giỏ hàng", "Đơn của tôi"])
 
     # ---------- THỰC ĐƠN ----------
-    with tab_menu:
+    with col_menu:
+        st.subheader("📋 Thực đơn")
         menu_df = read_df("SELECT * FROM menu WHERE is_available = 1 ORDER BY category, name")
         cats = ["Tất cả"] + [c for c in menu_df["category"].dropna().unique()]
         if hasattr(st, "pills"):
@@ -541,7 +551,7 @@ def customer_view():
         if fdf.empty:
             st.info("Không tìm thấy món phù hợp.")
         rows = list(fdf.to_dict("records"))
-        PER = 4
+        PER = 3
         for start in range(0, len(rows), PER):
             cols = st.columns(PER)
             for col, row in zip(cols, rows[start:start + PER]):
@@ -570,7 +580,7 @@ def customer_view():
                   on_click=lambda: st.session_state.update(just_ordered=None))
         if not jo:
             if not cart:
-                st.info("Giỏ hàng trống. Qua tab **Thực đơn** và bấm **➕ Thêm**.")
+                st.info("Giỏ hàng trống. Chọn món bên thực đơn và bấm **➕ Thêm**.")
             else:
                 subtotal = 0
                 for iid, it in list(cart.items()):
@@ -998,7 +1008,11 @@ def admin_view():
 
 
 # ================= CHẠY =================
-if st.session_state.view == "admin":
-    admin_view()
-else:
-    customer_view()
+try:
+    if st.session_state.view == "admin":
+        admin_view()
+    else:
+        customer_view()
+except Exception as _e:
+    st.error("⚠️ Ứng dụng gặp lỗi. Chi tiết bên dưới (hãy chụp gửi người hỗ trợ).")
+    st.exception(_e)
