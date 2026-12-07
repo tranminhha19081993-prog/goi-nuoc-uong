@@ -60,7 +60,7 @@ BANKS = {
 DEFAULT_SETTINGS = {
     "shop_name": "BrewDesk Coffee", "shop_address": "", "shop_phone": "",
     "bank_name": "MB Bank", "account_no": "", "account_name": "",
-    "qr_mode": "upload", "qr_image": "", "app_url": "",
+    "qr_mode": "upload", "qr_image": "", "app_url": "", "local_url": "",
     "invoice_footer": "Cảm ơn quý khách! Hẹn gặp lại ☕",
 }
 
@@ -104,6 +104,32 @@ def W(fn, *args, **kwargs):
             _wmode[name] = "old"
     return fn(*args, use_container_width=True, **kwargs)
 
+
+
+def is_cloud():
+    return os.path.exists("/mount/src") or bool(os.environ.get("STREAMLIT_SHARING_MODE")) or os.path.exists("/home/adminuser")
+
+
+def get_local_ip():
+    import socket
+    try:
+        sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sk.connect(("8.8.8.8", 80))  # không gửi gói tin, chỉ để hệ điều hành chọn card mạng
+        ip = sk.getsockname()[0]
+        sk.close()
+        return ip
+    except Exception:
+        try:
+            return socket.gethostbyname(socket.gethostname())
+        except Exception:
+            return "127.0.0.1"
+
+
+def server_port():
+    try:
+        return int(st.get_option("server.port") or 8501)
+    except Exception:
+        return 8501
 
 # ================= GIAO DIỆN =================
 st.markdown("""
@@ -954,22 +980,38 @@ def tab_settings():
         st.markdown(payment_panel_html(SET, 50000, "DH0 B01"), unsafe_allow_html=True)
 
     st.divider()
-    st.subheader("📱 QR cho từng bàn")
+    st.subheader("🌐 Địa chỉ truy cập & QR bàn")
     with st.container(border=True):
-        url = st.text_input("Link ứng dụng", SET["app_url"], placeholder="https://cafetrongphuoc.streamlit.app", key="s_url")
-        if st.button("Lưu link", key="btn_url"):
-            save_settings({"app_url": url.strip().rstrip("/")})
+        on_cloud = is_cloud()
+        auto_local = "" if on_cloud else f"http://{get_local_ip()}:{server_port()}"
+        c1, c2 = st.columns(2)
+        online = c1.text_input("🌍 Link online (mọi mạng, 4G/5G)", SET["app_url"],
+                               placeholder="https://cafetrongphuoc.streamlit.app", key="s_url")
+        local = c2.text_input("🏠 Link nội bộ IP:port (cùng Wi-Fi quán)", SET["local_url"] or auto_local,
+                              placeholder="http://192.168.1.10:8501", key="s_local")
+        if on_cloud:
+            st.caption("Bạn đang mở bản online. Hãy mở bản chạy trên máy quán để IP:port được tự nhận, hoặc nhập tay link nội bộ.")
+        else:
+            st.caption(f"Máy này đang có địa chỉ nội bộ: **{auto_local}**. Điện thoại cùng Wi-Fi mở địa chỉ này.")
+        if st.button("💾 Lưu link", key="btn_url"):
+            save_settings({"app_url": online.strip().rstrip("/"), "local_url": local.strip().rstrip("/")})
             st.rerun()
-        if SET["app_url"] and HAS_QR:
+        links = {}
+        if SET["app_url"]:
+            links["🌍 Online"] = SET["app_url"]
+        if SET["local_url"]:
+            links["🏠 Nội bộ (IP:port)"] = SET["local_url"]
+        if links and HAS_QR:
+            kind = st.radio("Tạo QR theo link", list(links), horizontal=True, key="qr_kind")
             tb = st.selectbox("Chọn bàn", [f"Bàn {i:02d}" for i in range(1, 21)] + ["Mang về (Take-away)"], key="qr_tb")
-            link = f"{SET['app_url']}/?ban={tb.replace(' ', '%20')}"
+            link = f"{links[kind]}/?ban={tb.replace(' ', '%20')}"
             uri = make_qr_uri(link, box=10)
             st.markdown(f"<div class='pay-card'><img src='{uri}'><div class='pay-info'><b>{esc(tb)}</b><br><small>{esc(link)}</small></div></div>",
                         unsafe_allow_html=True)
             W(st.download_button, "⬇️ Tải QR bàn (PNG)", data=base64.b64decode(uri.split(",")[1]),
               file_name=f"QR_{strip_accents(tb).replace(' ', '_')}.png", mime="image/png", key="dl_tbqr")
-        elif not SET["app_url"]:
-            st.caption("Nhập link ứng dụng để tạo QR cho từng bàn.")
+        elif not links:
+            st.caption("Nhập ít nhất một link rồi bấm Lưu để tạo QR cho từng bàn.")
 
     st.divider()
     st.subheader("💾 Sao lưu & khôi phục dữ liệu")
