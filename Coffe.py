@@ -84,6 +84,79 @@ st.set_page_config(page_title="BrewDesk - Gọi Món & Quản Lý Quán", page_i
                    layout="wide", initial_sidebar_state="collapsed")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+# ================= GHI NHỚ ĐĂNG NHẬP AN TOÀN =================
+REMEMBER_FILE = os.path.join(BASE_DIR, ".brewdesk_remember.dat")
+
+def _dpapi_crypt(raw: bytes, protect=True):
+    """Mã hóa/giải mã bằng Windows DPAPI; chỉ tài khoản Windows hiện tại giải mã được."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD),
+                    ("pbData", ctypes.POINTER(ctypes.c_byte))]
+
+    buf = ctypes.create_string_buffer(raw)
+    in_blob = DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_byte)))
+    out_blob = DATA_BLOB()
+    crypt32 = ctypes.WinDLL("Crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("Kernel32", use_last_error=True)
+    if protect:
+        ok = crypt32.CryptProtectData(ctypes.byref(in_blob), None, None, None, None, 0,
+                                      ctypes.byref(out_blob))
+    else:
+        ok = crypt32.CryptUnprotectData(ctypes.byref(in_blob), None, None, None, None, 0,
+                                        ctypes.byref(out_blob))
+    if not ok:
+        raise OSError(ctypes.get_last_error(), "Windows DPAPI không thể xử lý thông tin đăng nhập")
+    try:
+        return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+    finally:
+        kernel32.LocalFree(out_blob.pbData)
+
+
+def load_remembered_login():
+    if os.name != "nt" or not os.path.isfile(REMEMBER_FILE):
+        return {"username": "", "password": ""}
+    try:
+        with open(REMEMBER_FILE, "rb") as f:
+            encrypted = f.read()
+        raw = _dpapi_crypt(encrypted, protect=False)
+        data = json.loads(raw.decode("utf-8"))
+        return {"username": str(data.get("username", "")),
+                "password": str(data.get("password", ""))}
+    except Exception:
+        try:
+            os.remove(REMEMBER_FILE)
+        except Exception:
+            pass
+        return {"username": "", "password": ""}
+
+
+def save_remembered_login(username, password):
+    if os.name != "nt":
+        return False
+    raw = json.dumps({"username": str(username), "password": str(password)},
+                     ensure_ascii=False).encode("utf-8")
+    encrypted = _dpapi_crypt(raw, protect=True)
+    if not encrypted:
+        return False
+    with open(REMEMBER_FILE, "wb") as f:
+        f.write(encrypted)
+    return True
+
+
+def clear_remembered_login():
+    try:
+        if os.path.isfile(REMEMBER_FILE):
+            os.remove(REMEMBER_FILE)
+    except Exception:
+        pass
+
 DB_FILE = os.environ.get("CAFE_DB_PATH", os.path.join(BASE_DIR, "cafe_data.db"))
 IMG_DIR = os.environ.get("CAFE_IMG_DIR", os.path.join(BASE_DIR, "images"))
 VN_TZ = timezone(timedelta(hours=7))
@@ -569,6 +642,14 @@ def init_db():
     c.execute('''CREATE TABLE IF NOT EXISTS calls (
         id INTEGER PRIMARY KEY AUTOINCREMENT, table_num TEXT NOT NULL, kind TEXT NOT NULL,
         created_at TEXT, done INTEGER DEFAULT 0)''')
+    c.execute('''CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE,
+        display_name TEXT NOT NULL, password_hash TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'employee', active INTEGER DEFAULT 1,
+        created_at TEXT, updated_at TEXT)''')
+    c.execute('''CREATE TABLE IF NOT EXISTS notifications (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, title TEXT NOT NULL,
+        message TEXT NOT NULL, table_num TEXT, created_at TEXT NOT NULL)''')
     if c.execute("SELECT COUNT(*) FROM menu").fetchone()[0] == 0:
         sample = [
             ("Cà phê Sữa Đá", "Cà phê", 29000, "https://images.unsplash.com/photo-1559525839-b184a4d698c7?w=500", 1),
@@ -588,6 +669,151 @@ def init_db():
 init_db()
 
 
+def ensure_user_schema():
+    """Tự nâng cấp bảng users cũ, không làm mất các tài khoản hiện có."""
+    conn = get_connection()
+    try:
+        conn.execute("""CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL DEFAULT '',
+            display_name TEXT NOT NULL DEFAULT '',
+            password_hash TEXT NOT NULL DEFAULT '',
+            role TEXT NOT NULL DEFAULT 'employee',
+            active INTEGER DEFAULT 1,
+            created_at TEXT DEFAULT '',
+            updated_at TEXT DEFAULT ''
+        )""")
+        required = {
+            "id": "INTEGER",
+            "username": "TEXT DEFAULT ''",
+            "display_name": "TEXT DEFAULT ''",
+            "password_hash": "TEXT DEFAULT ''",
+            "role": "TEXT DEFAULT 'employee'",
+            "active": "INTEGER DEFAULT 1",
+            "created_at": "TEXT DEFAULT ''",
+            "updated_at": "TEXT DEFAULT ''",
+        }
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(users)").fetchall()}
+        for name, definition in required.items():
+            if name not in columns:
+                conn.execute(f"ALTER TABLE users ADD COLUMN {name} {definition}")
+
+        # Cấp ID ổn định cho các bản ghi được thêm cột id từ database cũ.
+        conn.execute("UPDATE users SET id=rowid WHERE id IS NULL OR id=0")
+        conn.execute("""
+            UPDATE users SET
+                username=CASE WHEN username IS NULL OR TRIM(username)=''
+                              THEN 'user_' || rowid ELSE TRIM(username) END,
+                display_name=CASE WHEN display_name IS NULL OR TRIM(display_name)=''
+                                  THEN COALESCE(NULLIF(TRIM(username),''),'Nhân viên')
+                                  ELSE TRIM(display_name) END,
+                password_hash=COALESCE(password_hash,''),
+                role=CASE WHEN LOWER(COALESCE(role,'')) IN
+                    ('admin','administrator','quản trị viên')
+                    THEN 'admin' ELSE 'employee' END,
+                active=COALESCE(active,1),
+                created_at=COALESCE(created_at,''),
+                updated_at=COALESCE(updated_at,'')
+        """)
+
+        # Tạo username duy nhất nếu database cũ có dữ liệu trùng.
+        duplicates = conn.execute("""
+            SELECT username FROM users GROUP BY username HAVING COUNT(*) > 1
+        """).fetchall()
+        for (username,) in duplicates:
+            rows = conn.execute(
+                "SELECT rowid FROM users WHERE username=? ORDER BY rowid", (username,)
+            ).fetchall()
+            for (rowid_value,) in rows[1:]:
+                conn.execute(
+                    "UPDATE users SET username=? WHERE rowid=?",
+                    (f"{username}_{rowid_value}", rowid_value)
+                )
+
+        conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_users_username ON users(username)")
+        conn.execute("CREATE INDEX IF NOT EXISTS ix_users_active_role ON users(active,role)")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+ensure_user_schema()
+
+
+def user_hash(password):
+    return hashlib.sha256(("brewdesk-user::" + str(password)).encode("utf-8")).hexdigest()
+
+
+def ensure_legacy_admin():
+    """Giữ tương thích tài khoản quản trị cũ khi nâng cấp database."""
+    row = read_df("SELECT id FROM users WHERE username = 'admin'")
+    if row.empty:
+        run("INSERT INTO users (username, display_name, password_hash, role, active, created_at, updated_at) VALUES (?,?,?,?,1,?,?)",
+            ("admin", "Quản trị viên", user_hash(get_admin_pass()), "admin", now_vn().strftime(DT_FMT), now_vn().strftime(DT_FMT)))
+
+
+def authenticate_user(username, password):
+    username = str(username or "").strip()
+    row = read_df("SELECT * FROM users WHERE username = ? AND active = 1", (username,))
+    if not row.empty and row.iloc[0]["password_hash"] == user_hash(password):
+        return {"username": username, "display_name": str(row.iloc[0]["display_name"]),
+                "role": str(row.iloc[0]["role"])}
+    # Fallback cho mật khẩu admin cũ trong Settings/Secrets/Env.
+    if username.lower() == "admin" and check_admin_pass(password):
+        return {"username": "admin", "display_name": "Quản trị viên", "role": "admin"}
+    return None
+
+
+def notify_all_users(kind, title, message, table_num=None):
+    run("INSERT INTO notifications (kind,title,message,table_num,created_at) VALUES (?,?,?,?,?)",
+        (str(kind), str(title), str(message), str(table_num or ""), now_vn().strftime(DT_FMT)))
+    # Giữ lịch sử thông báo gọn, tránh database tăng không giới hạn.
+    run("DELETE FROM notifications WHERE id NOT IN (SELECT id FROM notifications ORDER BY id DESC LIMIT 500)")
+
+
+def render_global_notifications():
+    """Thông báo đồng bộ qua SQLite; mỗi phiên Streamlit nhận mỗi sự kiện một lần."""
+    try:
+        if not st.session_state.get("notification_bootstrapped", False):
+            latest = read_df("SELECT COALESCE(MAX(id),0) AS max_id FROM notifications")
+            st.session_state.last_global_notification_id = int(latest.iloc[0]["max_id"]) if not latest.empty else 0
+            st.session_state.notification_bootstrapped = True
+    except Exception:
+        pass
+    try:
+        @st.fragment(run_every="3s")
+        def _poll_notifications():
+            last_id = int(st.session_state.get("last_global_notification_id", 0) or 0)
+            df = read_df("SELECT * FROM notifications WHERE id > ? ORDER BY id ASC LIMIT 30", (last_id,))
+            if not df.empty:
+                for _, n in df.iterrows():
+                    nid = int(n["id"])
+                    st.session_state.last_global_notification_id = max(
+                        nid, int(st.session_state.get("last_global_notification_id", 0) or 0))
+                    st.toast(str(n["message"]), icon="💵" if n["kind"] == "paid" else "🔔")
+                    if n["kind"] == "paid":
+                        voice_enqueue([{"id": f"global-paid-{nid}", "text": str(n["message"])}],
+                                      delay=0, repeat=1, force=True)
+        _poll_notifications()
+    except Exception:
+        # Tương thích các phiên bản Streamlit chưa có fragment polling.
+        try:
+            latest = read_df("SELECT * FROM notifications ORDER BY id DESC LIMIT 1")
+            if not latest.empty:
+                n = latest.iloc[0]
+                nid = int(n["id"])
+                if nid > int(st.session_state.get("last_global_notification_id", 0) or 0):
+                    st.session_state.last_global_notification_id = nid
+                    st.toast(str(n["message"]), icon="💵" if n["kind"] == "paid" else "🔔")
+                    if n["kind"] == "paid":
+                        voice_enqueue([{"id": f"global-paid-{nid}", "text": str(n["message"])}],
+                                      delay=0, repeat=1, force=True)
+        except Exception:
+            pass
+
+
 def get_settings():
     s = dict(DEFAULT_SETTINGS)
     try:
@@ -604,6 +830,60 @@ def save_settings(d):
         conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (k, str(v)))
     conn.commit()
     conn.close()
+
+
+def user_hash(password):
+    return hashlib.sha256(("brewdesk-user::" + str(password)).encode("utf-8")).hexdigest()
+
+
+def ensure_legacy_admin():
+    if read_df("SELECT id FROM users WHERE username='admin'").empty:
+        now = now_vn().strftime(DT_FMT)
+        run("INSERT INTO users (username,display_name,password_hash,role,active,created_at,updated_at) VALUES (?,?,?,?,1,?,?)",
+            ("admin", "Quản trị viên", user_hash(get_admin_pass()), "admin", now, now))
+
+
+def authenticate_user(username, password):
+    username = str(username or "").strip()
+    df = read_df("SELECT * FROM users WHERE username=? AND active=1", (username,))
+    if not df.empty and str(df.iloc[0]["password_hash"]) == user_hash(password):
+        r = df.iloc[0]
+        return {"username": username, "display_name": str(r["display_name"]), "role": str(r["role"])}
+    if username.lower() == "admin" and check_admin_pass(password):
+        return {"username":"admin","display_name":"Quản trị viên","role":"admin"}
+    return None
+
+
+def notify_all_users(kind, title, message, table_num=None):
+    run("INSERT INTO notifications (kind,title,message,table_num,created_at) VALUES (?,?,?,?,?)",
+        (kind, title, message, str(table_num or ""), now_vn().strftime(DT_FMT)))
+
+
+def render_global_notifications():
+    try:
+        @st.fragment(run_every="3s")
+        def poll():
+            last = int(st.session_state.get("last_global_notification_id", 0) or 0)
+            df = read_df("SELECT * FROM notifications WHERE id>? ORDER BY id LIMIT 30", (last,))
+            for _, r in df.iterrows():
+                nid = int(r["id"])
+                st.session_state.last_global_notification_id = nid
+                st.toast(str(r["message"]), icon="💵" if r["kind"] == "paid" else "🔔")
+                if r["kind"] == "paid":
+                    voice_enqueue([{"id":f"notify-paid-{nid}","text":str(r["message"])}],
+                                  delay=0, repeat=1, force=True)
+        poll()
+    except Exception:
+        last = int(st.session_state.get("last_global_notification_id", 0) or 0)
+        df = read_df("SELECT * FROM notifications WHERE id>? ORDER BY id LIMIT 10", (last,))
+        for _, r in df.iterrows():
+            st.session_state.last_global_notification_id = int(r["id"])
+            st.toast(str(r["message"]), icon="💵" if r["kind"] == "paid" else "🔔")
+            if r["kind"] == "paid":
+                voice_enqueue([{"id":f"notify-paid-{int(r['id'])}","text":str(r["message"])}],
+                              delay=0, repeat=1, force=True)
+
+
 
 
 # ================= ẢNH =================
@@ -1544,13 +1824,24 @@ def apply_background():
 
 # ================= SESSION =================
 qp = st.query_params
-defaults = {"cart": {}, "is_admin": False, "last_order_id": None, "last_call_id": None, "my_orders": [],
+defaults = {"cart": {}, "is_admin": False, "current_user": None, "logout_confirm": False, "last_global_notification_id": 0, "last_order_id": None, "last_call_id": None, "my_orders": [],
             "just_ordered": None, "voice_replay": None, "login_fails": 0, "login_lock_until": 0.0, "last_call": {},
-            "view": "admin" if qp.get("admin") in ("1", "true") else "customer"}
+            "view": "customer" if qp.get("ban") else "admin"}
 for k, v in defaults.items():
     if k not in st.session_state:
         st.session_state[k] = v
+ensure_legacy_admin()
 SET = get_settings()
+st.markdown("""
+<style>
+.block-container{max-width:1500px;padding-top:1rem;padding-bottom:3rem}
+div[data-testid="stVerticalBlockBorderWrapper"]{border-radius:16px!important;border-color:rgba(120,90,65,.22)!important}
+.stButton>button,.stDownloadButton>button,.stFormSubmitButton>button{min-height:42px;border-radius:11px!important;font-weight:650!important;white-space:normal!important;line-height:1.25!important}
+.stTextInput input,.stNumberInput input,.stSelectbox [data-baseweb="select"]>div,.stTextArea textarea{border-radius:10px!important;min-height:42px}
+.stTabs [data-baseweb="tab"]{min-height:44px;font-weight:650}
+@media(max-width:768px){.block-container{padding-left:.75rem;padding-right:.75rem;padding-top:.5rem}.stTabs [data-baseweb="tab"]{padding:8px 9px;font-size:12px}[data-testid="stHorizontalBlock"]{gap:.5rem}}
+</style>
+""",unsafe_allow_html=True)
 TABLE_COUNT = max(1, int(float(SET.get("table_count") or 20)))
 ACCEPTING = str(SET.get("accepting_orders", "1")) != "0"
 apply_background()
@@ -1918,6 +2209,9 @@ def table_invoice_row(table, df, adj=None):
 def collect_table(table, override=None):
     """Thu tiền cả bàn: áp giá đã điều chỉnh (nếu có) vào các đơn, đánh dấu đã thu + báo âm thanh."""
     df = unpaid_orders_of(table)
+    if df.empty:
+        return
+    paid_order_ids = [int(x) for x in df["id"].tolist()]
     adj = override or get_table_adj().get(table)
     if adj and not df.empty:
         calc = adj_calc(df["subtotal"].sum(), adj.get("manual_pct"), adj.get("manual_amt"), adj.get("promo_code"))
@@ -1934,6 +2228,10 @@ def collect_table(table, override=None):
             run("UPDATE orders SET discount = ?, total = ?, manual_pct = 0, manual_amt = ?, promo_code = '' WHERE id = ?",
                 (d_i, t_i, d_i, int(r["id"])))
     run("UPDATE orders SET paid = 1 WHERE table_num = ? AND paid = 0 AND status != 'Hủy'", (table,))
+    placeholders = ",".join(["?"] * len(paid_order_ids))
+    paid_sum = read_df(f"SELECT COALESCE(SUM(total),0) AS amount FROM orders WHERE id IN ({placeholders}) AND paid=1 AND status!='Hủy'", tuple(paid_order_ids))
+    paid_total = float(paid_sum.iloc[0]["amount"]) if not paid_sum.empty else 0.0
+    notify_all_users("paid", "Đã thu tiền", f"{table} đã thu tiền. Tổng thanh toán {vnd(paid_total)}.", table)
     run("DELETE FROM table_adj WHERE table_num = ?", (table,))
     tn = table_no(table)
     for k in (f"tb_mp_{tn}", f"tb_ma_{tn}", f"tb_pc_{tn}"):
@@ -2305,6 +2603,7 @@ def customer_orders_view():
 
 
 def customer_view():
+    render_global_notifications()
     tables = all_tables()
     if "table_sel" not in st.session_state or st.session_state.table_sel not in tables:
         t0 = qp.get("ban", tables[0])
@@ -2321,9 +2620,15 @@ def customer_view():
     status_chip = ("<span class='chip'>🟢 Đang nhận đơn</span>" if ACCEPTING
                    else "<span class='chip off'>⏸️ Tạm ngưng nhận đơn</span>")
     addr_chip = f"<span class='chip'>📍 {esc(SET['shop_address'])}</span>" if SET.get("shop_address") else ""
-    st.markdown(f"""<div class="brand-banner"><div><h1>☕ {esc(SET['shop_name'])}</h1>
-        <p>Chọn món & gửi đơn thẳng tới quầy · không cần chờ</p><div class="chips">{status_chip}{addr_chip}</div></div>
-        <div class="table-badge">🪑 {esc(table)}</div></div>""", unsafe_allow_html=True)
+    head_left, head_table, head_staff = st.columns([5.0, 1.25, 1.8])
+    with head_left:
+        st.markdown(f"""<div class="brand-banner"><div><h1>☕ {esc(SET['shop_name'])}</h1>
+            <p>Chọn món & gửi đơn thẳng tới quầy · không cần chờ</p>
+            <div class="chips">{status_chip}{addr_chip}</div></div></div>""", unsafe_allow_html=True)
+    with head_table:
+        st.markdown(f"<div class='table-badge' style='margin-top:12px'>🪑 {esc(table)}</div>", unsafe_allow_html=True)
+    with head_staff:
+        st.button("🔐 Dành cho nhân viên", key="to_admin_top", on_click=goto, args=("admin",), use_container_width=True)
 
     with kbox("row_calls"):
         cc1, cc2 = st.columns(2)
@@ -2357,8 +2662,6 @@ def customer_view():
             b1.markdown(f"<div class='cb-text'>🛒 {n_items} món<br><b>{vnd(sub_all)}</b></div>", unsafe_allow_html=True)
             b2.button("Xem giỏ ›", key="cb_go", on_click=set_nav, args=("cart",))
 
-    st.write("")
-    st.button("🔐 Dành cho nhân viên", key="to_admin", on_click=goto, args=("admin",))
 
 
 # ==============================================================================
@@ -2401,21 +2704,41 @@ def toggle_accepting():
 
 
 def admin_login():
+    remembered = load_remembered_login()
     _, mid, _ = st.columns([1, 1.6, 1])
     with mid:
-        st.markdown("""<div class="brand-banner"><div><h1>🔐 Đăng nhập quản lý</h1>
-            <p>Đơn hàng, thực đơn, doanh thu & cài đặt</p></div></div>""", unsafe_allow_html=True)
+        st.markdown("""<div class="brand-banner"><div><h1>🔐 Đăng nhập BrewDesk Coffee</h1>
+            <p>Vui lòng đăng nhập để sử dụng hệ thống</p></div></div>""", unsafe_allow_html=True)
         with st.container(border=True):
             lock_left = int(st.session_state.login_lock_until - time.time())
             with st.form("login_form"):
-                pwd = st.text_input("Mật khẩu quản trị", type="password", placeholder="Nhập mật khẩu...")
-                ok = W(st.form_submit_button, "Đăng nhập", type="primary")
+                username = st.text_input("Tên đăng nhập", value=remembered["username"],
+                                         placeholder="Nhập user", autocomplete="username")
+                pwd = st.text_input("Mật khẩu", value=remembered["password"], type="password",
+                                    placeholder="Nhập mật khẩu", autocomplete="current-password")
+                remember = st.checkbox("Ghi nhớ user và pass trên máy này",
+                                        value=bool(remembered["username"] and remembered["password"]))
+                ok = W(st.form_submit_button, "Đăng nhập", type="primary", use_container_width=True)
+            st.caption("Thông tin đăng nhập được mã hóa bằng Windows DPAPI và chỉ giải mã được bằng tài khoản Windows hiện tại.")
+            if os.name != "nt":
+                st.caption("Chức năng ghi nhớ mật khẩu an toàn hiện hỗ trợ Windows; trên hệ điều hành khác, hãy dùng trình quản lý mật khẩu của trình duyệt.")
             if lock_left > 0:
-                st.error(f"🔒 Nhập sai quá nhiều lần. Thử lại sau {lock_left} giây.")
+                st.error(f"🔒 Thử lại sau {lock_left} giây.")
             elif ok:
-                if check_admin_pass(pwd):
-                    st.session_state.is_admin = True
+                user = authenticate_user(username, pwd)
+                if user:
+                    if remember:
+                        try:
+                            if not save_remembered_login(username.strip(), pwd):
+                                st.warning("Không thể lưu mật khẩu trên hệ điều hành này.")
+                        except Exception as e:
+                            st.warning(f"Đăng nhập thành công nhưng không lưu được thông tin: {e}")
+                    else:
+                        clear_remembered_login()
+                    st.session_state.current_user = user
+                    st.session_state.is_admin = user["role"] == "admin"
                     st.session_state.login_fails = 0
+                    st.session_state.logout_confirm = False
                     st.rerun()
                 else:
                     st.session_state.login_fails += 1
@@ -2423,9 +2746,9 @@ def admin_login():
                     if left <= 0:
                         st.session_state.login_lock_until = time.time() + 60
                         st.session_state.login_fails = 0
-                        st.error("🔒 Sai 5 lần liên tiếp. Tạm khóa đăng nhập 60 giây.")
+                        st.error("🔒 Sai 5 lần. Tạm khóa đăng nhập 60 giây.")
                     else:
-                        st.error(f"Mật khẩu không đúng. Còn {left} lần thử.")
+                        st.error(f"Sai tài khoản hoặc mật khẩu. Còn {left} lần thử.")
         st.button("← Về trang gọi món", key="back_cust1", on_click=goto, args=("customer",))
 
 
@@ -3585,8 +3908,80 @@ def tab_settings():
             st.error(f"Lỗi: {e}")
 
 
+def tab_users():
+    st.subheader("👥 Quản lý tài khoản")
+    with st.container(border=True):
+        st.markdown("**Tạo tài khoản nhân viên / quản trị viên**")
+        with st.form("create_staff_user", clear_on_submit=True):
+            c1,c2=st.columns(2)
+            username=c1.text_input("Tên đăng nhập", placeholder="nv.ca1")
+            display=c2.text_input("Tên hiển thị")
+            c3,c4=st.columns(2)
+            password=c3.text_input("Mật khẩu (tối thiểu 6 ký tự)", type="password")
+            role=c4.selectbox("Vai trò", ["Nhân viên","Quản trị viên"])
+            submit=st.form_submit_button("➕ Tạo tài khoản", type="primary", use_container_width=True)
+        if submit:
+            if not username.strip() or not display.strip() or len(password)<6:
+                st.error("Nhập đầy đủ thông tin; mật khẩu tối thiểu 6 ký tự.")
+            elif not re.fullmatch(r"[A-Za-z0-9_.-]{3,40}",username.strip()):
+                st.error("Tên đăng nhập phải 3–40 ký tự, không dấu; dùng chữ, số, . _ -")
+            else:
+                now=now_vn().strftime(DT_FMT)
+                try:
+                    ensure_user_schema()
+                    run("INSERT INTO users (username,display_name,password_hash,role,active,created_at,updated_at) VALUES (?,?,?,?,1,?,?)",
+                        (username.strip(),display.strip(),user_hash(password),"admin" if role=="Quản trị viên" else "employee",now,now))
+                    st.success("Đã tạo tài khoản."); st.rerun()
+                except sqlite3.IntegrityError as e:
+                    st.error(f"Không tạo được tài khoản: tên đăng nhập đã tồn tại hoặc dữ liệu bị trùng. Chi tiết: {e}")
+                except sqlite3.OperationalError as e:
+                    st.error(f"Lỗi cấu trúc/cơ sở dữ liệu khi tạo tài khoản: {e}. Hãy sao lưu cafe_data.db rồi mở lại ứng dụng.")
+                except Exception as e:
+                    st.error(f"Lỗi tạo tài khoản: {type(e).__name__}: {e}")
+    try:
+        ensure_user_schema()
+        df=read_df("SELECT id,username,display_name,role,active FROM users ORDER BY role DESC,username")
+    except Exception as e:
+        st.error(f"Không thể tải danh sách tài khoản: {type(e).__name__}: {e}")
+        return
+    for _,r in df.iterrows():
+        uid=int(r["id"])
+        with st.container(border=True):
+            a,b,c,d=st.columns([1,1.4,1,1.2])
+            a.markdown(f"**{esc(r['username'])}**"); b.write(str(r["display_name"]))
+            c.write("Quản trị" if r["role"]=="admin" else "Nhân viên")
+            d.write("Hoạt động" if int(r["active"]) else "Đã khóa")
+            if r["username"]==st.session_state.get("current_user",{}).get("username"):
+                st.caption("Tài khoản đang đăng nhập"); continue
+            x,y,z=st.columns(3)
+            if x.button("Đổi mật khẩu",key=f"usrpw{uid}"): st.session_state[f"usrpw_open{uid}"]=True
+            if y.button("Khóa / Mở",key=f"usractive{uid}"):
+                if r["role"] == "admin" and int(r["active"]) and int(read_df("SELECT COUNT(*) AS n FROM users WHERE role='admin' AND active=1").iloc[0]["n"]) <= 1:
+                    st.error("Không thể khóa quản trị viên hoạt động cuối cùng.")
+                else:
+                    run("UPDATE users SET active=?,updated_at=? WHERE id=?",(0 if int(r["active"]) else 1,now_vn().strftime(DT_FMT),uid)); st.rerun()
+            if z.button("Xóa",key=f"usrdel{uid}"): st.session_state[f"usrdel_open{uid}"]=True
+            if st.session_state.get(f"usrpw_open{uid}"):
+                with st.form(f"usrpwform{uid}"):
+                    pw=st.text_input("Mật khẩu mới",type="password"); save=st.form_submit_button("Lưu mật khẩu")
+                if save:
+                    if len(pw)<6: st.error("Mật khẩu tối thiểu 6 ký tự.")
+                    else:
+                        run("UPDATE users SET password_hash=?,updated_at=? WHERE id=?",(user_hash(pw),now_vn().strftime(DT_FMT),uid))
+                        st.session_state.pop(f"usrpw_open{uid}",None); st.success("Đã đổi mật khẩu."); st.rerun()
+            if st.session_state.get(f"usrdel_open{uid}"):
+                st.warning("Xác nhận xóa tài khoản?")
+                x,y=st.columns(2)
+                if x.button("Xác nhận xóa",key=f"usrdelyes{uid}"):
+                    if r["role"] == "admin" and int(read_df("SELECT COUNT(*) AS n FROM users WHERE role='admin' AND active=1").iloc[0]["n"]) <= 1:
+                        st.error("Không thể xóa quản trị viên hoạt động cuối cùng.")
+                    else:
+                        run("DELETE FROM users WHERE id=?",(uid,)); st.rerun()
+                if y.button("Hủy",key=f"usrdelno{uid}"): st.session_state.pop(f"usrdel_open{uid}",None); st.rerun()
+
+
 def admin_view():
-    if not st.session_state.is_admin:
+    if not st.session_state.get("current_user"):
         admin_login()
         return
     st.markdown(f"""<div class="brand-banner"><div><h1>🛎️ {esc(SET['shop_name'])} · Quản lý</h1>
@@ -3598,20 +3993,33 @@ def admin_view():
         h1.toggle("Nhận đơn online", value=ACCEPTING, key="acc_toggle", on_change=toggle_accepting)
         h2.button("← Trang khách", key="back_cust2", on_click=goto, args=("customer",))
         if h3.button("Đăng xuất", key="logout"):
-            st.session_state.is_admin = False
-            st.session_state.view = "customer"
-            st.rerun()
-    t1, t2, t3, t4, t5 = st.tabs(["🔔 Đơn hàng", "📊 Báo cáo", "🍹 Thực đơn", "🎟️ Khuyến mãi", "⚙️ Cài đặt"])
-    with t1:
-        tab_orders()
-    with t2:
-        tab_dashboard()
-    with t3:
-        tab_menu()
-    with t4:
-        tab_promo()
-    with t5:
-        tab_settings()
+            st.session_state.logout_confirm = True
+    if st.session_state.get("logout_confirm", False):
+        with st.container(border=True):
+            st.warning("Bạn có chắc chắn muốn đăng xuất khỏi BrewDesk Coffee?")
+            confirm_col, cancel_col = st.columns(2)
+            if confirm_col.button("Có, đăng xuất", key="logout_yes", type="primary", use_container_width=True):
+                st.session_state.is_admin = False
+                st.session_state.current_user = None
+                st.session_state.logout_confirm = False
+                st.session_state.view = "admin"
+                st.rerun()
+            if cancel_col.button("Không, tiếp tục làm việc", key="logout_no", use_container_width=True):
+                st.session_state.logout_confirm = False
+                st.rerun()
+    render_global_notifications()
+    current = st.session_state.get("current_user") or {"display_name":"Quản trị viên","role":"admin"}
+    st.caption(f"Đăng nhập: **{esc(current.get('display_name',''))}** · {'Quản trị viên' if current.get('role')=='admin' else 'Nhân viên'}")
+    if current.get("role") == "admin":
+        t1,t2,t3,t4,t5,t6=st.tabs(["🔔 Đơn hàng","📊 Báo cáo","🍹 Thực đơn","🎟️ Khuyến mãi","👥 Tài khoản","⚙️ Cài đặt"])
+        with t1: tab_orders()
+        with t2: tab_dashboard()
+        with t3: tab_menu()
+        with t4: tab_promo()
+        with t5: tab_users()
+        with t6: tab_settings()
+    else:
+        with st.tabs(["🔔 Đơn hàng"])[0]: tab_orders()
 
 
 # ================= CHẠY =================
